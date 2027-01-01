@@ -33,7 +33,7 @@ jobs:
       - name: Sync web UI into Android assets & build single-file embed
         run: |
           chmod +x scripts/sync_web_to_android.sh
-          ./scripts/sync_web_to_android.sh      - name: Set up JDK 17
+          ./scripts/sync_web_to_android.sh       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
           distribution: "temurin"
