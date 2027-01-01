@@ -37,8 +37,12 @@ jobs:
 
       - name: Sync web UI into Android assets & build single-file embed
         run: |
-          chmod +x scripts/sync_web_to_android.sh
-          ./scripts/sync_web_to_android.sh
+          if [ -f "scripts/sync_web_to_android.sh" ]; then
+            chmod +x scripts/sync_web_to_android.sh
+            ./scripts/sync_web_to_android.sh
+          else
+            echo "scripts/sync_web_to_android.sh not found, skipping sync."
+          fi
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -53,7 +57,15 @@ jobs:
 
       - name: Build Debug APK
         working-directory: android
-        run: gradle assembleDebug --stacktrace --no-daemon
+        run: |
+          if [ -x "./gradlew" ]; then
+            ./gradlew assembleDebug --stacktrace --no-daemon
+          elif [ -f "./gradlew" ]; then
+            chmod +x ./gradlew
+            ./gradlew assembleDebug --stacktrace --no-daemon
+          else
+            gradle assembleDebug --stacktrace --no-daemon
+          fi
 
       - name: Upload Debug APK artifact
         uses: actions/upload-artifact@v4
@@ -67,15 +79,18 @@ jobs:
         with:
           name: jarvis-embed-html
           path: dist/jarvis-embed.html
-          if-no-files-found: warn
+          if-no-files-found: ignore
 
       - name: Decode Release Keystore (if secrets configured)
         id: keystore
         env:
           KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEYALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          if [ -z "$KEYSTORE_B64" ]; then
-            echo "No keystore secret configured; skipping release APK."
+          if [ -z "$KEYSTORE_B64" ] || [ -z "$KEYSTORE_PASSWORD" ] || [ -z "$KEY_ALIAS" ] || [ -z "$KEY_PASSWORD" ]; then
+            echo "Release signing secrets incomplete; skipping release APK."
             exit 0
           fi
           printf '%s' "$KEYSTORE_B64" | tr -d '\r\n' | base64 -d > "$RUNNER_TEMP/release.jks"
@@ -88,9 +103,17 @@ jobs:
         env:
           KEYSTORE_PATH: ${{ steps.keystore.outputs.path }}
           KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEYALIAS }}
           KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        run: gradle assembleRelease --stacktrace --no-daemon
+        run: |
+          if [ -x "./gradlew" ]; then
+            ./gradlew assembleRelease --stacktrace --no-daemon
+          elif [ -f "./gradlew" ]; then
+            chmod +x ./gradlew
+            ./gradlew assembleRelease --stacktrace --no-daemon
+          else
+            gradle assembleRelease --stacktrace --no-daemon
+          fi
 
       - name: Upload Signed Release APK artifact
         if: steps.keystore.outputs.decoded == 'true'
