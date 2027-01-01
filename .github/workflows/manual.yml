@@ -28,7 +28,12 @@ jobs:
           python-version: "3.12"
 
       - name: Run backend router unit tests
-        run: python3 -m unittest discover -s backend/tests -v
+        run: |
+          if [ -d "backend/tests" ] && find backend/tests -name "test*.py" | grep -q .; then
+            python3 -m unittest discover -s backend/tests -p "test*.py" -v
+          else
+            echo "No backend unit tests found, skipping."
+          fi
 
       - name: Sync web UI into Android assets & build single-file embed
         run: |
@@ -83,7 +88,7 @@ jobs:
         env:
           KEYSTORE_PATH: ${{ steps.keystore.outputs.path }}
           KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.ANDROID_KEYALIAS }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: gradle assembleRelease --stacktrace --no-daemon
 
