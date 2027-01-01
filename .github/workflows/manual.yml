@@ -1,124 +1,232 @@
-name: Build Android APK
+name: Manual Android Build
 
 on:
-  push:
-    branches: [ main, master ]
-    paths:
-      - "web/**"
-      - "android/**"
-      - "scripts/**"
-      - ".github/workflows/manual.yml"
-      - ".github/workflows/build-apk.yml"
-  pull_request:
-    branches: [ main, master ]
   workflow_dispatch:
+    inputs:
+      project_dir:
+        description: "Gradle project folder (blank = auto: android/, then repo root)"
+        type: string
+        required: false
+        default: ""
+      build_release:
+        description: "Also build a signed release APK if all signing secrets exist"
+        type: boolean
+        default: true
+      skip_android:
+        description: "Skip the Android build (run scripts and backend tests only, NO APK)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  JAVA_VERSION: "17"
+  # Used only when the Gradle wrapper is missing and no version can be read from it
+  FALLBACK_GRADLE_VERSION: "8.13"
 
 jobs:
-  build-apk:
-    name: Compile JARVIS Debug & Optional Signed Release APK
+  build:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
 
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v7
 
-      - name: Set up Python 3.12
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Run backend router unit tests
+      - name: Run web-to-Android sync script (optional)
         run: |
-          if [ -d "backend/tests" ] && find backend/tests -name "test*.py" | grep -q .; then
-            python3 -m unittest discover -s backend/tests -p "test*.py" -v
+          script="scripts/sync_web_to_android.sh"
+          if [ -f "$script" ]; then
+            sed -i 's/\r$//' "$script"
+            bash "$script"
           else
-            echo "No backend unit tests found, skipping."
+            echo "::notice::$script not found - skipping sync."
           fi
 
-      - name: Sync web UI into Android assets & build single-file embed
+      - name: Run backend tests (optional)
         run: |
-          if [ -f "scripts/sync_web_to_android.sh" ]; then
-            chmod +x scripts/sync_web_to_android.sh
-            ./scripts/sync_web_to_android.sh
-          else
-            echo "scripts/sync_web_to_android.sh not found, skipping sync."
-          fi
-
-      - name: Set up JDK 17
-        uses: actions/setup-java@v4
-        with:
-          distribution: "temurin"
-          java-version: "17"
-
-      - name: Setup Gradle 8.8
-        uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: "8.8"
-
-      - name: Build Debug APK
-        working-directory: android
-        run: |
-          if [ -x "./gradlew" ]; then
-            ./gradlew assembleDebug --stacktrace --no-daemon
-          elif [ -f "./gradlew" ]; then
-            chmod +x ./gradlew
-            ./gradlew assembleDebug --stacktrace --no-daemon
-          else
-            gradle assembleDebug --stacktrace --no-daemon
-          fi
-
-      - name: Upload Debug APK artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: jarvis-debug-apk
-          path: android/app/build/outputs/apk/debug/*.apk
-          if-no-files-found: error
-
-      - name: Upload Single-file Embeddable Web UI
-        uses: actions/upload-artifact@v4
-        with:
-          name: jarvis-embed-html
-          path: dist/jarvis-embed.html
-          if-no-files-found: ignore
-
-      - name: Decode Release Keystore (if secrets configured)
-        id: keystore
-        env:
-          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.ANDROID_KEYALIAS }}
-          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        run: |
-          if [ -z "$KEYSTORE_B64" ] || [ -z "$KEYSTORE_PASSWORD" ] || [ -z "$KEY_ALIAS" ] || [ -z "$KEY_PASSWORD" ]; then
-            echo "Release signing secrets incomplete; skipping release APK."
+          if [ ! -d backend/tests ] || [ -z "$(find backend/tests -name 'test*.py' -print -quit)" ]; then
+            echo "::notice::No backend/tests/test*.py files - skipping backend tests."
             exit 0
           fi
-          printf '%s' "$KEYSTORE_B64" | tr -d '\r\n' | base64 -d > "$RUNNER_TEMP/release.jks"
-          echo "path=$RUNNER_TEMP/release.jks" >> "$GITHUB_OUTPUT"
-          echo "decoded=true" >> "$GITHUB_OUTPUT"
+          python3 -m venv "$RUNNER_TEMP/venv"
+          source "$RUNNER_TEMP/venv/bin/activate"
+          for req in requirements.txt backend/requirements.txt; do
+            if [ -f "$req" ]; then
+              pip install -r "$req"
+            fi
+          done
+          PYTHONPATH=".:backend" python -m unittest discover -s backend/tests -v
 
-      - name: Build Signed Release APK (when keystore secret is present)
-        if: steps.keystore.outputs.decoded == 'true'
-        working-directory: android
+      - name: Locate Android project
+        id: project
+        if: ${{ !inputs.skip_android }}
         env:
-          KEYSTORE_PATH: ${{ steps.keystore.outputs.path }}
-          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.ANDROID_KEYALIAS }}
-          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          REQUESTED_DIR: ${{ inputs.project_dir }}
         run: |
-          if [ -x "./gradlew" ]; then
-            ./gradlew assembleRelease --stacktrace --no-daemon
-          elif [ -f "./gradlew" ]; then
-            chmod +x ./gradlew
-            ./gradlew assembleRelease --stacktrace --no-daemon
-          else
-            gradle assembleRelease --stacktrace --no-daemon
+          has_settings() { [ -f "$1/settings.gradle" ] || [ -f "$1/settings.gradle.kts" ]; }
+
+          dir=""
+          if [ -n "$REQUESTED_DIR" ]; then
+            case "$REQUESTED_DIR" in
+              /*|*..*) echo "::error::project_dir must be a relative path inside the repo."; exit 1 ;;
+            esac
+            if has_settings "${REQUESTED_DIR%/}"; then dir="${REQUESTED_DIR%/}"; fi
+          elif has_settings android; then
+            dir="android"
+          elif has_settings .; then
+            dir="."
           fi
 
-      - name: Upload Signed Release APK artifact
-        if: steps.keystore.outputs.decoded == 'true'
-        uses: actions/upload-artifact@v4
+          if [ -z "$dir" ]; then
+            echo "::error::No Android Gradle project found. Expected android/settings.gradle(.kts) or settings.gradle(.kts) in the repo root."
+            echo "Required layout (inside android/ or at the repo root):"
+            echo "  settings.gradle(.kts)"
+            echo "  build.gradle(.kts)"
+            echo "  gradle.properties"
+            echo "  gradlew + gradle/wrapper/{gradle-wrapper.jar,gradle-wrapper.properties}"
+            echo "  app/build.gradle(.kts)"
+            echo "  app/src/main/AndroidManifest.xml"
+            echo "--- settings.gradle files found elsewhere (pass that folder as project_dir):"
+            find . -name 'settings.gradle*' -not -path './.git/*'
+            echo "--- ZIP files (GitHub does not unzip them; upload the extracted files):"
+            find . -iname '*.zip' -not -path './.git/*'
+            echo "--- repo contents (2 levels):"
+            find . -maxdepth 2 -not -path './.git*' | sort
+            exit 1
+          fi
+
+          if [ -z "$(find "$dir" -maxdepth 3 \( -name build.gradle -o -name build.gradle.kts \) -print -quit)" ]; then
+            echo "::error::Found settings.gradle in '$dir' but no build.gradle(.kts). Add the project and app build files."
+            exit 1
+          fi
+          if [ -z "$(find "$dir" -name AndroidManifest.xml -path '*src/main/*' -print -quit)" ]; then
+            echo "::warning::No src/main/AndroidManifest.xml under '$dir' - the build will probably fail."
+          fi
+
+          # A local.properties committed from another device points to the wrong SDK
+          rm -f "$dir/local.properties"
+
+          props="$dir/gradle/wrapper/gradle-wrapper.properties"
+          version=""
+          if [ -f "$props" ]; then
+            version="$(sed -nE 's#.*gradle-([0-9]+(\.[0-9]+)+(-rc-[0-9]+)?)-(bin|all)\.zip.*#\1#p' "$props")"
+          fi
+
+          if [ -f "$dir/gradlew" ] && [ -f "$dir/gradle/wrapper/gradle-wrapper.jar" ] && [ -f "$props" ]; then
+            sed -i 's/\r$//' "$dir/gradlew"
+            chmod +x "$dir/gradlew"
+            echo "cmd=./gradlew" >> "$GITHUB_OUTPUT"
+            echo "provision=" >> "$GITHUB_OUTPUT"
+          else
+            version="${version:-$FALLBACK_GRADLE_VERSION}"
+            echo "::warning::Gradle wrapper incomplete in '$dir' - using Gradle $version instead."
+            echo "cmd=gradle" >> "$GITHUB_OUTPUT"
+            echo "provision=$version" >> "$GITHUB_OUTPUT"
+          fi
+          echo "dir=$dir" >> "$GITHUB_OUTPUT"
+          echo "Using Android project: $dir"
+
+      - name: Set up JDK
+        if: ${{ steps.project.outputs.dir != '' }}
+        uses: actions/setup-java@v6
         with:
-          name: jarvis-release-apk
-          path: android/app/build/outputs/apk/release/*.apk
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+
+      - name: Set up Android SDK
+        if: ${{ steps.project.outputs.dir != '' }}
+        uses: android-actions/setup-android@v4
+
+      - name: Set up Gradle
+        if: ${{ steps.project.outputs.dir != '' }}
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-provider: basic
+          gradle-version: ${{ steps.project.outputs.provision }}
+
+      - name: Run Android unit tests (optional)
+        if: ${{ steps.project.outputs.dir != '' }}
+        working-directory: ${{ steps.project.outputs.dir }}
+        env:
+          GRADLE_CMD: ${{ steps.project.outputs.cmd }}
+        run: |
+          if [ -n "$(find . \( -path '*/src/test/*.kt' -o -path '*/src/test/*.java' \) -print -quit)" ]; then
+            "$GRADLE_CMD" testDebugUnitTest --stacktrace
+          else
+            echo "::notice::No Android unit tests found - skipping."
+          fi
+
+      - name: Build Debug APK
+        if: ${{ steps.project.outputs.dir != '' }}
+        working-directory: ${{ steps.project.outputs.dir }}
+        env:
+          GRADLE_CMD: ${{ steps.project.outputs.cmd }}
+        run: |
+          "$GRADLE_CMD" assembleDebug --stacktrace
+
+      - name: Upload Debug APK
+        if: ${{ steps.project.outputs.dir != '' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: debug-apk
+          path: ${{ steps.project.outputs.dir }}/**/build/outputs/apk/**/*-debug.apk
           if-no-files-found: error
+
+      - name: Check signing secrets
+        id: signing
+        if: ${{ steps.project.outputs.dir != '' && inputs.build_release }}
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          missing=()
+          for name in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
+            [ -n "${!name}" ] || missing+=("$name")
+          done
+          if [ "${#missing[@]}" -eq 0 ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Skipping release build. Missing secrets: ${missing[*]}"
+          fi
+
+      - name: Build signed Release APK
+        if: ${{ steps.signing.outputs.ready == 'true' }}
+        working-directory: ${{ steps.project.outputs.dir }}
+        env:
+          GRADLE_CMD: ${{ steps.project.outputs.cmd }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          keystore="$RUNNER_TEMP/release.keystore"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > "$keystore"
+          keytool -list -keystore "$keystore" \
+            -storepass:env ANDROID_KEYSTORE_PASSWORD \
+            -alias "$ANDROID_KEY_ALIAS" > /dev/null
+          "$GRADLE_CMD" assembleRelease --stacktrace \
+            "-Pandroid.injected.signing.store.file=$keystore" \
+            "-Pandroid.injected.signing.store.password=$ANDROID_KEYSTORE_PASSWORD" \
+            "-Pandroid.injected.signing.key.alias=$ANDROID_KEY_ALIAS" \
+            "-Pandroid.injected.signing.key.password=$ANDROID_KEY_PASSWORD"
+
+      - name: Upload Release APK
+        if: ${{ steps.signing.outputs.ready == 'true' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-apk
+          path: ${{ steps.project.outputs.dir }}/**/build/outputs/apk/**/*-release.apk
+          if-no-files-found: error
+
+      - name: Remove keystore
+        if: ${{ always() }}
+        run: rm -f "$RUNNER_TEMP/release.keystore"
